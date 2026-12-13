@@ -30,9 +30,9 @@ const MAX_TRADES_TO_ENTER = 80; // still young: do not chase old runners
 const ENTRY_GAIN_BPS = 1000; // +10% vs the first-seen price
 const RECENT_GAIN_BPS = 500; // +5% vs five trades ago
 const MIN_BUY_SHARE_BPS = 6000; // >= 60% of recent volume from buys
-const TAKE_PROFIT_BPS = 3000; // +30% vs entry
-const STOP_LOSS_BPS = -1500; // -15% vs entry
-const TRAIL_ARM_BPS = 2000; // trailing stop arms at +20%
+const TAKE_PROFIT_BPS = 5000; // +50% vs entry
+const STOP_LOSS_BPS = -1000; // -10% vs entry
+const TRAIL_ARM_BPS = 1500; // trailing stop arms at +15%
 const TRAIL_GIVEBACK_BPS = 800; // exit 8% below the peak since entry
 const MAX_HOLD_TRADES = 150; // time stop, counted in that coin's trades
 const SLIPPAGE_BPS = 300;
@@ -44,6 +44,9 @@ interface CoinStat {
   complete: boolean;
   trades: number;
   lastSlot: number;
+  // First-seen price, kept forever: the entry-gain rule measures from here.
+  firstNum: bigint | null;
+  firstDen: bigint | null;
   // Price history as (virtual quote reserves / virtual token reserves) pairs,
   // newest last, capped at six entries so "five trades ago" is always at hand.
   prices: Array<[bigint, bigint]>;
@@ -100,6 +103,10 @@ function buyShareBps(stat: CoinStat): number {
 function noteTrade(stat: CoinStat, price: [bigint, bigint], buy: boolean, sol: bigint, slot: number): void {
   stat.trades += 1;
   stat.lastSlot = slot;
+  if (stat.firstNum === null) {
+    stat.firstNum = price[0];
+    stat.firstDen = price[1];
+  }
   stat.prices.push(price);
   if (stat.prices.length > 6) stat.prices.shift();
   stat.recent.push({ buy, sol });
@@ -117,6 +124,8 @@ function observe(batch: Batch): void {
           complete: false,
           trades: 0,
           lastSlot: event.slot,
+          firstNum: null,
+          firstDen: null,
           prices: [],
           recent: [],
         };
@@ -131,6 +140,8 @@ function observe(batch: Batch): void {
           complete: false,
           trades: 0,
           lastSlot: event.slot,
+          firstNum: null,
+          firstDen: null,
           prices: [],
           recent: [],
         };
@@ -154,8 +165,7 @@ function observe(batch: Batch): void {
 // Decide the exits for positions already held. One sell order per position,
 // for the whole token balance, so the exit pays one transaction fee.
 function planExits(state: BotState, orders: OrderInput[]): void {
-  for (const position of state.positions.values()) {
-    const mint = position.mint;
+  for (const [mint, position] of state.positions.entries()) {
     const now = priceOf(mint, state);
     if (now === null) continue;
     const entry = entries.get(mint);
@@ -201,7 +211,8 @@ function planEntries(state: BotState, orders: OrderInput[], alreadyTraded: Set<s
     if (stat.trades < MIN_TRADES_TO_ENTER || stat.trades > MAX_TRADES_TO_ENTER) continue;
     if (held.has(mint) || pendingBuys.has(mint)) continue;
     if (stat.prices.length < 6) continue;
-    const first: [bigint, bigint] = stat.prices[0];
+    if (stat.firstNum === null || stat.firstDen === null) continue;
+    const first: [bigint, bigint] = [stat.firstNum, stat.firstDen];
     const now: [bigint, bigint] = stat.prices[stat.prices.length - 1];
     if (!gainAtLeast(now, first, ENTRY_GAIN_BPS)) continue;
     const ref: [bigint, bigint] = stat.prices[stat.prices.length - 6];
@@ -240,19 +251,20 @@ await runBot({
     // Sync entry records with the account the harness reports: a position
     // that appears without a record gets its entry price from the live curve
     // now; a position that is gone has its record dropped.
-    for (const position of state.positions.values()) {
-      if (!entries.has(position.mint)) {
-        const now = priceOf(position.mint, state);
-        const stat = stats.get(position.mint);
+    for (const [mint, position] of state.positions.entries()) {
+      void position;
+      if (!entries.has(mint)) {
+        const now = priceOf(mint, state);
+        const stat = stats.get(mint);
         if (now !== null) {
-          entries.set(position.mint, {
+          entries.set(mint, {
             entryNum: now[0],
             entryDen: now[1],
             peakNum: now[0],
             peakDen: now[1],
             entryTrades: stat !== undefined ? stat.trades : 0,
           });
-          alreadyTraded.add(position.mint);
+          alreadyTraded.add(mint);
         }
       }
     }
